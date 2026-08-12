@@ -1,17 +1,25 @@
+/**
+ * Prometheus AdHoc Server (PSP Networking Engine)
+ * Handles TCP connections for PSP AdHoc matching, room management,
+ * cross-region mapping, chat, and status XML logging.
+ */
+
 const net = require('net');
-const fs = require('fs');
+const fs = require('fs').promises;
 const path = require('path');
 const db = require('./mysql');
-require('./aemu_postoffice.js');
+//require('./aemu_postoffice.js');
 
 // --- Configuration Constants ---
-const SERVER_PORT = 27312;
-const SERVER_USER_MAXIMUM = 1024;
-const SERVER_USER_TIMEOUT = 15; // in seconds
-const SERVER_STATUS_XMLOUT = path.join(__dirname, 'www', 'status.xml');
+const SERVER_PORT = 27312;              // TCP listening port
+const SERVER_USER_MAXIMUM = 1024;        // Max concurrent connection limit
+const SERVER_USER_TIMEOUT = 15;          // Timeout duration in seconds for inactive users
+const SERVER_STATUS_XMLOUT = path.join(__dirname, 'www', 'status.xml');     // Output path for live status
+const SERVER_STATUS_TMP = path.join(__dirname, 'www', 'status.xml.tmp');   // Temp path for atomic file writes
 const SERVER_SHUTDOWN_MESSAGE = "PROMETHEUS HUB IS SHUTTING DOWN!";
 
 // --- Opcodes ---
+// Numeric identifiers defining packet command types sent between client and server
 const OPCODES = {
     PING: 0,
     LOGIN: 1,
@@ -24,12 +32,13 @@ const OPCODES = {
 };
 
 // --- Packet Structures & Sizes ---
+// Constants defining data block lengths used in standard PSP AdhocCTL protocols
 const PRODUCT_CODE_LENGTH = 9;
 const ADHOCCTL_GROUPNAME_LEN = 8;
 const ADHOCCTL_NICKNAME_LEN = 128;
-const ETHER_ADDR_LEN = 6;
+const ETHER_ADDR_LEN = 6; // MAC Address length in bytes
 
-// Packet Sizes derived from original C packed structs
+// Expected exact byte sizes for incoming and outgoing binary packets
 const SIZES = {
     LOGIN_PACKET: 1 + ETHER_ADDR_LEN + ADHOCCTL_NICKNAME_LEN + PRODUCT_CODE_LENGTH, // 144 bytes
     CONNECT_C2S_PACKET: 1 + ADHOCCTL_GROUPNAME_LEN,                                 // 9 bytes
@@ -42,50 +51,77 @@ const SIZES = {
 };
 
 // --- InMemory Database ---
-// Mimicking the double-linked tree hierarchy: Games -> Groups -> Users
-let activeUsers = new Set();
-let games = new Map(); // gameProductCode -> Game Object
+let activeUsers = new Set(); // Stores all connected user objects
+let games = new Map();       // Maps productCode -> Game Object containing player count & active groups
 
-// Simple mock for the SQLite crosslink/product tables
-// In a real app, populate this from your sqlite database if needed.
-const databaseMock = {
-    crosslinks: new Map(), // id_from -> id_to
-    productids: new Map()  // id -> display_name
+// Local caches loaded from MySQL to reduce DB query load during runtime
+const databaseCache = {
+    crosslinks: new Map(), // Maps game regions/code aliases (id_from -> id_to)
+    productids: new Map()  // Maps product IDs to display names (id -> display_name)
 };
 
+// Maps raw game codes to cross-region group identifiers
 const groupnamemap = new Map([
     ['ULES0064', 'CODRTV'],
     ['ULUS1021', 'CODRTV']
 ]);
 
+// Maximum capacity limits per lobby group type
+const groupsize = new Map([
+    ['CODRTV', 24]
+]);
+
+let isUpdatingXml = false; // Mutex flag to prevent simultaneous XML write operations
+
 // --- Helper Functions ---
 
+/**
+ * Escapes special characters in string inputs to generate safe XML output.
+ * @param {string} str - Raw input text
+ * @returns {string} XML-safe string
+ */
 function escapeXml(str) {
+    if (!str) return '';
     return str.replace(/&/g, '&amp;')
               .replace(/</g, '&lt;')
               .replace(/>/g, '&gt;')
               .replace(/"/g, '&quot;');
 }
 
-function updateStatusLog() {
+/**
+ * Safely transmits a binary Buffer to a user socket, handling errors by logging out the user.
+ * @param {Object} user - Target user state object
+ * @param {Buffer} buffer - Packet payload to send
+ */
+function safeWrite(user, buffer) {
+    if (user.socket && !user.socket.destroyed && user.socket.writable) {
+        user.socket.write(buffer, (err) => {
+            if (err) logoutUser(user);
+        });
+    }
+}
+
+/**
+ * Asynchronously generates an updated XML file tracking all active games, room groups, and online players.
+ * Uses atomic writing (writes to a temporary file first, then renames it) to prevent XML read corruption.
+ */
+async function updateStatusLog() {
+    if (isUpdatingXml) return;
+    isUpdatingXml = true;
+
     try {
         const dir = path.dirname(SERVER_STATUS_XMLOUT);
-        if (!fs.existsSync(dir)) {
-            fs.mkdirSync(dir, { recursive: true });
-        }
-        
+        await fs.mkdir(dir, { recursive: true });
+
         let xml = `<?xml version="1.0" encoding="UTF-8"?>\n`;
         xml += `<?xml-stylesheet type="text/xsl" href="status.xsl"?>\n`;
         xml += `<prometheus usercount="${activeUsers.size}">\n`;
 
         for (const [productCode, game] of games.entries()) {
-            
-            // Replace the async db.execute call inside your XML generator loop with this:
-                const displayName = escapeXml(databaseMock.productids.get(productCode) || productCode);
-                console.log(displayName);
-                xml += `\t<game name="${displayName}" usercount="${game.playercount}">\n`;
-            
-                let activeCount = 0;
+            const displayName = escapeXml(databaseCache.productids.get(productCode) || productCode);
+            xml += `\t<game name="${displayName}" usercount="${game.playercount}">\n`;
+
+            let activeCount = 0;
             for (const [groupName, group] of game.groups.entries()) {
                 const escapedGroupName = escapeXml(groupName);
                 xml += `\t\t<group name="${escapedGroupName}" usercount="${group.playercount}">\n`;
@@ -102,350 +138,388 @@ function updateStatusLog() {
             }
 
             xml += `\t</game>\n`;
-            
         }
 
-
-            xml += `</prometheus>`;
-            fs.writeFileSync(SERVER_STATUS_XMLOUT, xml);
-        //fs.writeFileSync(SERVER_STATUS_XMLOUT, xml);
+        xml += `</prometheus>`;
+        
+        // Write to temp file first, then atomically rename to final path
+        await fs.writeFile(SERVER_STATUS_TMP, xml, 'utf8');
+        await fs.rename(SERVER_STATUS_TMP, SERVER_STATUS_XMLOUT);
     } catch (err) {
-        console.error('Failed to update XML status log:', err.message);
+        console.error('[XML Error] Failed to update status log:', err.message);
+    } finally {
+        isUpdatingXml = false;
     }
 }
 
+/**
+ * Resolves crosslinks and adds unknown product IDs to both local cache and MySQL database.
+ * @param {string} productCode - Raw product code sent by client
+ * @returns {string} Final mapped product code
+ */
 function gameProductOverride(productCode) {
-    if (databaseMock.crosslinks.has(productCode)) {
-        const crosslink = databaseMock.crosslinks.get(productCode);
-        console.log(`Crosslinked ${productCode} to ${crosslink}.`);
+    // Check if this product code should map to another (e.g., cross-region support)
+    if (databaseCache.crosslinks.has(productCode)) {
+        const crosslink = databaseCache.crosslinks.get(productCode);
+        console.log(`[Crosslink] Mapped ${productCode} to ${crosslink}.`);
         return crosslink;
     }
-    if (!databaseMock.productids.has(productCode)) {
-        console.log(`Unknown Product ID ${productCode} detected. Adding to database & cache.`);
-        
-        // Cache it temporarily with its raw ID so it works immediately
-        databaseMock.productids.set(productCode, productCode);
+    
+    // If unknown, cache it and insert into MySQL asynchronously
+    if (!databaseCache.productids.has(productCode)) {
+        console.log(`[New Product] Unknown ID ${productCode} added to database.`);
+        databaseCache.productids.set(productCode, productCode);
 
-        // Fire-and-forget DB insertion in the background
+        // Non-blocking database insertion
         db.execute('INSERT IGNORE INTO psp_games (game_id) VALUES (?)', [productCode])
-            .catch(err => console.error('Failed to auto-insert new game ID:', err.message));
+            .catch(err => console.error('[DB Error] Auto-insert failed:', err.message));
     }
     return productCode;
-    /*if (!databaseMock.productids.has(productCode)) {
-        databaseMock.productids.set(productCode, productCode);
-        console.log(`Added Unknown Product ID ${productCode} to Database.`);
-    }
-    return productCode;*/
 }
 
-// --- Server Definition ---
+/**
+ * Handles cross-region group indexing to distribute players across multiple room sub-buckets when lobbies fill up.
+ * @param {string} groupName - Target base group/room name
+ * @param {Object} game - Active game instance
+ * @param {Object} user - User requesting group allocation
+ * @returns {string} Indexed target group name (e.g., "CODRTV00")
+ */
+function crossregion(groupName, game, user) {
+    // Return existing room name if user is already inside one of the matching buckets
+    for (const [existingGroupName, group] of game.groups.entries()) {
+        if (existingGroupName.startsWith(groupName) && group.players.has(user)) {
+            return existingGroupName;
+        }
+    }
 
+    let bucketIndex = 0;
+    const maxCapacity = groupsize.get(groupName) || 24;
+
+    // Find first available room index under capacity limits
+    while (true) {
+        const paddedIndex = `${groupName}${String(bucketIndex).padStart(2, '0')}`;
+        const group = game.groups.get(paddedIndex);
+
+        if (!group) {
+            return paddedIndex;
+        } else if (group.playercount < maxCapacity) {
+            return paddedIndex;
+        }
+
+        bucketIndex++;
+    }
+}
+
+// --- Server & Connection Matrix ---
+
+/**
+ * Main TCP Server Instance.
+ * Accepts incoming socket connections, constructs the User session object, and registers data listeners.
+ */
 const server = net.createServer((socket) => {
-    // Enforce max user restriction
+    socket.setNoDelay(true);
+    // Refuse connections when maximum server capacity is reached
     if (activeUsers.size >= SERVER_USER_MAXIMUM) {
+        console.log(`[Rejected] Connection dropped (Server full).`);
         socket.destroy();
         return;
     }
 
-    // Convert string IP to raw integer (network byte order as expected by structural conversions)
-    const ipString = socket.remoteAddress.replace(/^.*:/, ''); // strip IPv6 prefix if present
+    // Extract raw remote IP address into IPv4 format and Big-Endian integer representation
+    const ipString = socket.remoteAddress ? socket.remoteAddress.replace(/^.*:/, '') : '0.0.0.0';
     const ipParts = ipString.split('.').map(Number);
     const ipBuf = Buffer.alloc(4);
+    
     if (ipParts.length === 4) {
-        ipBuf.writeUInt8(ipParts[0], 0);
-        ipBuf.writeUInt8(ipParts[1], 1);
-        ipBuf.writeUInt8(ipParts[2], 2);
-        ipBuf.writeUInt8(ipParts[3], 3);
+        ipParts.forEach((part, idx) => ipBuf.writeUInt8(part, idx));
     }
     const rawIp = ipBuf.readUInt32BE(0);
 
-    // Guard against duplicate IPs
-    /*for (let u of activeUsers) {
-        if (u.ip === rawIp) {
-            socket.destroy();
-            return;
-        }
-    }*/
-
-    // User Object Structure
+    // Initial state object for connected client
     const user = {
-        socket: socket,
+        socket,
         ip: rawIp,
-        ipString: ipParts.length === 4 ? ipParts.join('.') : '0.0.0.0',
-        mac: null,         // Buffer (6 bytes)
+        ipString: ipParts.length === 4 ? ipString : '0.0.0.0',
+        mac: null,
         macString: '',
         name: '',
-        gameCode: null,    // string
-        groupName: null,   // string
+        gameCode: null,
+        groupName: null,
         lastRecv: Date.now(),
-        rxBuffer: Buffer.alloc(0),
-        state: 'WAITING'   // WAITING, LOGGED_IN
+        rxBuffer: Buffer.alloc(0), // Accumulation buffer for partial socket data streams
+        state: 'WAITING'           // States: 'WAITING' -> 'LOGGED_IN'
     };
 
     activeUsers.add(user);
-    console.log(`New Connection from ${user.ipString}.`);
+    console.log(`[Connect] New client connected from ${user.ipString}.`);
     updateStatusLog();
 
+    // Data ingestion listener
     socket.on('data', (data) => {
         user.lastRecv = Date.now();
         user.rxBuffer = Buffer.concat([user.rxBuffer, data]);
         processUserBuffer(user);
     });
 
-    socket.on('close', () => {
-        logoutUser(user);
-    });
-
-    socket.on('error', (err) => {
-        // Silently capture socket disruptions
-        logoutUser(user);
-    });
+    socket.on('close', () => logoutUser(user));
+    socket.on('error', () => logoutUser(user));
 });
 
-// Timeout cleaner loop (replaces the manual tick checks every 1ms loop)
+/**
+ * Inactivity Timeout Garbage Collector.
+ * Runs every 2 seconds to disconnect users who haven't sent packets within SERVER_USER_TIMEOUT.
+ */
 setInterval(() => {
     const now = Date.now();
     for (let user of activeUsers) {
         if (now - user.lastRecv >= SERVER_USER_TIMEOUT * 1000) {
-            console.log(`User ${user.name || user.ipString} timed out.`);
+            console.log(`[Timeout] User ${user.name || user.ipString} timed out.`);
             user.socket.destroy();
         }
     }
-}, 1000);
+}, 2000);
 
 // --- Protocol Engine ---
 
+/**
+ * Processes incoming packet data stored in the user's receive buffer based on their authentication state.
+ * @param {Object} user - Connected user session state
+ */
 function processUserBuffer(user) {
     let processing = true;
 
     while (processing && user.rxBuffer.length > 0) {
-        const opcode = user.rxBuffer[0];
+        const opcode = user.rxBuffer[0]; // First byte indicates packet command
 
         if (user.state === 'WAITING') {
+            // Unauthenticated users must transmit a LOGIN packet first
             if (opcode === OPCODES.LOGIN) {
                 if (user.rxBuffer.length >= SIZES.LOGIN_PACKET) {
                     const packet = user.rxBuffer.subarray(0, SIZES.LOGIN_PACKET);
                     user.rxBuffer = user.rxBuffer.subarray(SIZES.LOGIN_PACKET);
                     handleLoginPacket(user, packet);
                 } else {
-                    processing = false; // Need more data
+                    processing = false; // Wait for full packet to arrive
                 }
             } else {
-                console.log(`Invalid Opcode 0x${opcode.toString(16).toUpperCase()} in Waiting State from ${user.ipString}.`);
+                console.log(`[Invalid Packet] Invalid opcode 0x${opcode.toString(16).toUpperCase()} in WAITING state from ${user.ipString}.`);
                 user.socket.destroy();
                 processing = false;
             }
-        } else if (user.state === 'OFFLINE' || user.state === 'LOGGED_IN') {
-            // Logged-in routing matrix
-            if (opcode === OPCODES.PING) {
-                user.rxBuffer = user.rxBuffer.subarray(1); // Drop ping byte
-            } else if (opcode === OPCODES.CONNECT) {
-                if (user.rxBuffer.length >= SIZES.CONNECT_C2S_PACKET) {
-                    const packet = user.rxBuffer.subarray(0, SIZES.CONNECT_C2S_PACKET);
-                    user.rxBuffer = user.rxBuffer.subarray(SIZES.CONNECT_C2S_PACKET);
-                    handleConnectPacket(user, packet);
-                } else { processing = false; }
-            } else if (opcode === OPCODES.DISCONNECT) {
-                user.rxBuffer = user.rxBuffer.subarray(1);
-                disconnectUser(user);
-            } else if (opcode === OPCODES.SCAN) {
-                user.rxBuffer = user.rxBuffer.subarray(1);
-                handleScanRequest(user);
-            } else if (opcode === OPCODES.CHAT) {
-                if (user.rxBuffer.length >= SIZES.CHAT_C2S_PACKET) {
-                    const packet = user.rxBuffer.subarray(0, SIZES.CHAT_C2S_PACKET);
-                    user.rxBuffer = user.rxBuffer.subarray(SIZES.CHAT_C2S_PACKET);
-                    handleChatPacket(user, packet);
-                } else { processing = false; }
-            } else {
-                console.log(`Invalid Opcode 0x${opcode.toString(16).toUpperCase()} in Logged-In State from ${user.name} (MAC: ${user.macString} - IP: ${user.ipString}).`);
-                user.socket.destroy();
-                processing = false;
+        } else if (user.state === 'LOGGED_IN') {
+            // Authenticated users process command opcodes
+            switch (opcode) {
+                case OPCODES.PING:
+                    user.rxBuffer = user.rxBuffer.subarray(1); // Consume 1-byte ping heartbeat
+                    break;
+
+                case OPCODES.CONNECT:
+                    if (user.rxBuffer.length >= SIZES.CONNECT_C2S_PACKET) {
+                        const packet = user.rxBuffer.subarray(0, SIZES.CONNECT_C2S_PACKET);
+                        user.rxBuffer = user.rxBuffer.subarray(SIZES.CONNECT_C2S_PACKET);
+                        handleConnectPacket(user, packet);
+                    } else { processing = false; }
+                    break;
+
+                case OPCODES.DISCONNECT:
+                    user.rxBuffer = user.rxBuffer.subarray(1);
+                    disconnectUser(user);
+                    break;
+
+                case OPCODES.SCAN:
+                    user.rxBuffer = user.rxBuffer.subarray(1);
+                    handleScanRequest(user);
+                    break;
+
+                case OPCODES.CHAT:
+                    if (user.rxBuffer.length >= SIZES.CHAT_C2S_PACKET) {
+                        const packet = user.rxBuffer.subarray(0, SIZES.CHAT_C2S_PACKET);
+                        user.rxBuffer = user.rxBuffer.subarray(SIZES.CHAT_C2S_PACKET);
+                        handleChatPacket(user, packet);
+                    } else { processing = false; }
+                    break;
+
+                default:
+                    console.log(`[Invalid Packet] Opcode 0x${opcode.toString(16).toUpperCase()} unknown in LOGGED_IN state from ${user.name}.`);
+                    user.socket.destroy();
+                    processing = false;
+                    break;
             }
         }
     }
 }
 
-// --- Request Handlers ---
+// --- Protocol Request Handlers ---
 
+/**
+ * Handles incoming LOGIN packets. Parses and validates MAC address, nickname, and game product code.
+ * @param {Object} user - User object
+ * @param {Buffer} buffer - Raw login binary packet
+ */
 function handleLoginPacket(user, buffer) {
-    // Read elements out of packed structural sequence
     const mac = buffer.subarray(1, 7);
-    
-    // Read raw fields stripping null properties
-    let name = buffer.subarray(7, 7 + ADHOCCTL_NICKNAME_LEN).toString('utf8').replace(/\0/g, '');
-    let gameCode = buffer.subarray(7 + ADHOCCTL_NICKNAME_LEN, 7 + ADHOCCTL_NICKNAME_LEN + PRODUCT_CODE_LENGTH).toString('ascii').replace(/\0/g, '');
+    let name = buffer.subarray(7, 7 + ADHOCCTL_NICKNAME_LEN).toString('utf8').replace(/\0/g, '').trim();
+    let gameCode = buffer.subarray(7 + ADHOCCTL_NICKNAME_LEN, 7 + ADHOCCTL_NICKNAME_LEN + PRODUCT_CODE_LENGTH).toString('ascii').replace(/\0/g, '').trim();
 
-    // Product Code Integrity Filtering
+    // Sanity checks on MAC address format and Game Product Code
     const validProductCode = /^[A-Z0-9]+$/.test(gameCode);
     const isBroadcastMac = mac.equals(Buffer.from([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]));
     const isZeroMac = mac.equals(Buffer.from([0x00, 0x00, 0x00, 0x00, 0x00, 0x00]));
 
     if (!validProductCode || isBroadcastMac || isZeroMac || name.length === 0) {
-        console.log(`Invalid Login Packet Contents from ${user.ipString}.`);
+        console.log(`[Bad Login] Dropped bad payload from ${user.ipString}.`);
         user.socket.destroy();
         return;
     }
 
+    // Apply product code aliases/crosslinks
     gameCode = gameProductOverride(gameCode);
 
+    // Save user details
     user.mac = mac;
     user.macString = Array.from(mac).map(b => b.toString(16).toUpperCase().padStart(2, '0')).join(':');
     user.name = name;
     user.gameCode = gameCode;
     user.state = 'LOGGED_IN';
 
-    // Update global reference map matching gameCode structural patterns
+    // Register user under target game room category
     if (!games.has(gameCode)) {
         games.set(gameCode, { playercount: 0, groups: new Map() });
     }
+
     const game = games.get(gameCode);
     game.playercount++;
 
-    console.log(`${user.name} (MAC: ${user.macString} - IP: ${user.ipString}) started playing ${gameCode}.`);
+    console.log(`[Login] User "${user.name}" (${user.macString}) joined game "${gameCode}".`);
     updateStatusLog();
 }
 
+/**
+ * Handles CONNECT requests from users attempting to join a lobby/group within their current game.
+ * Broadcasts presence notification packets to other members in the group.
+ * @param {Object} user - User object
+ * @param {Buffer} buffer - Raw connect payload binary packet
+ */
 function handleConnectPacket(user, buffer) {
     let rawGroupName = buffer.subarray(1, 1 + ADHOCCTL_GROUPNAME_LEN);
-    // Strip trailing null characters safely
-    let groupName = rawGroupName.toString('ascii').replace(/\0/g, '');
+    let groupName = rawGroupName.toString('ascii').replace(/\0/g, '').trim();
 
-    // Validate name characters alphanumeric matching C criteria
+    // Group name validation
     if (!/^[A-Za-z0-9]*$/.test(groupName)) {
-        console.log(`${user.name} attempted to join invalid ${user.gameCode} group ${groupName || '[Empty]'}.`);
+        console.log(`[Connect Warning] Invalid group name "${groupName}" from ${user.name}.`);
         user.socket.destroy();
         return;
     }
 
+    // Guard against users attempting to join multiple groups simultaneously without leaving
     if (user.groupName !== null) {
-        console.log(`${user.name} attempted to join ${user.gameCode} group ${groupName} without disconnecting from ${user.groupName} first.`);
+        console.log(`[Connect Warning] ${user.name} tried joining without disconnecting from current group.`);
         user.socket.destroy();
         return;
     }
 
     const game = games.get(user.gameCode);
-    let newgroupname = groupName;
-    if (groupnamemap.has(groupName)){
-       const basePrefix = groupnamemap.get(groupName);
-    
-        // Pass the base prefix straight into the bucket assigner
-        newgroupname = crossregion(basePrefix, game, user);
-    } else {
-        if (!game.groups.has(newgroupname)) {
-            game.groups.set(newgroupname, { playercount: 0, players: new Set() });
-        }
+    let targetGroupName = groupName;
+
+    // Apply cross-region group mapping if applicable
+    if (groupnamemap.has(groupName)) {
+        const basePrefix = groupnamemap.get(groupName);
+        targetGroupName = crossregion(basePrefix, game, user);
     }
-    const group = game.groups.get(newgroupname);
-    //console.log(newgroupname);
-    console.log(newgroupname);
-    // Send existing peers metadata updates, and acquire their operational information
+
+    // Create target room group if it doesn't exist yet
+    if (!game.groups.has(targetGroupName)) {
+        game.groups.set(targetGroupName, { playercount: 0, players: new Set(), bssid: Buffer.from(user.mac) });
+    }
+
+    const group = game.groups.get(targetGroupName);
+
+    if (!group.bssid) {
+        group.bssid = Buffer.from(user.mac);
+    }
+
+    // Construct Virtual BSSID payload packet
     const bssidPacket = Buffer.alloc(SIZES.CONNECT_BSSID_S2C_PACKET);
     bssidPacket.writeUInt8(OPCODES.CONNECT_BSSID, 0);
-    user.mac.copy(bssidPacket, 1);
-
-    /*for (let peer of group.players) {
-        // Send our data to peer
-        const toPeer = Buffer.alloc(SIZES.CONNECT_S2C_PACKET);
-        toPeer.writeUInt8(OPCODES.CONNECT, 0);
-        Buffer.from(user.name, 'utf8').copy(toPeer, 1, 0, ADHOCCTL_NICKNAME_LEN);
-        user.mac.copy(toPeer, 1 + ADHOCCTL_NICKNAME_LEN);
-        toPeer.writeUInt32BE(user.ip, 1 + ADHOCCTL_NICKNAME_LEN + ETHER_ADDR_LEN);
-        peer.socket.write(toPeer);
-
-        // Send peer data to us
-        const toUs = Buffer.alloc(SIZES.CONNECT_S2C_PACKET);
-        toUs.writeUInt8(OPCODES.CONNECT, 0);
-        Buffer.from(peer.name, 'utf8').copy(toUs, 1, 0, ADHOCCTL_NICKNAME_LEN);
-        peer.mac.copy(toUs, 1 + ADHOCCTL_NICKNAME_LEN);
-        toUs.writeUInt32BE(peer.ip, 1 + ADHOCCTL_NICKNAME_LEN + ETHER_ADDR_LEN);
-        user.socket.write(toUs);
-
-        // Track ultimate node for BSSID simulation selection
-        peer.mac.copy(bssidPacket, 1);
-    }*/
-
-        // --- REPLACE YOUR OLD FOR-LOOP WITH THIS DIAGNOSTIC VERSION ---
+    //user.mac.copy(bssidPacket, 1);
+    group.bssid.copy(bssidPacket, 1);
+    // Broadcast user presence to existing group members and notify new user about existing members
     for (let peer of group.players) {
-        // Diagnostic Log: Check if a physical PSP and emulator are trying to mix
-        const isPeerEmulator = peer.name.includes("PPSSPP") || peer.macString.startsWith("02:00");
-        const isUserEmulator = user.name.includes("PPSSPP") || user.macString.startsWith("02:00");
-        
-        if (isPeerEmulator !== isUserEmulator) {
-            console.log(`\n[PORT ALERT] Cross-play attempt detected in group "${groupName}"!`);
-            console.log(` -> Device 1 (${user.name}): IP ${user.ipString} | MAC: ${user.macString}`);
-            console.log(` -> Device 2 (${peer.name}): IP ${peer.ipString} | MAC: ${peer.macString}`);
-            console.log(`NOTE: If MOH Heroes fails to connect now, Windows/Android is blocking the underlying UDP sockets.\n`);
-        }
-
-        // Send our data to peer
+        // Send new user details -> existing peer
         const toPeer = Buffer.alloc(SIZES.CONNECT_S2C_PACKET);
         toPeer.writeUInt8(OPCODES.CONNECT, 0);
         Buffer.from(user.name, 'utf8').copy(toPeer, 1, 0, ADHOCCTL_NICKNAME_LEN);
         user.mac.copy(toPeer, 1 + ADHOCCTL_NICKNAME_LEN);
         toPeer.writeUInt32BE(user.ip, 1 + ADHOCCTL_NICKNAME_LEN + ETHER_ADDR_LEN);
-        peer.socket.write(toPeer);
+        safeWrite(peer, toPeer);
 
-        // Send peer data to us
+        // Send existing peer details -> new user
         const toUs = Buffer.alloc(SIZES.CONNECT_S2C_PACKET);
         toUs.writeUInt8(OPCODES.CONNECT, 0);
         Buffer.from(peer.name, 'utf8').copy(toUs, 1, 0, ADHOCCTL_NICKNAME_LEN);
         peer.mac.copy(toUs, 1 + ADHOCCTL_NICKNAME_LEN);
         toUs.writeUInt32BE(peer.ip, 1 + ADHOCCTL_NICKNAME_LEN + ETHER_ADDR_LEN);
-        user.socket.write(toUs);
+        safeWrite(user, toUs);
 
-        // Track ultimate node for BSSID simulation selection
-        peer.mac.copy(bssidPacket, 1);
+        
     }
 
     group.players.add(user);
     group.playercount++;
-    user.groupName = newgroupname;
+    user.groupName = targetGroupName;
 
-    // Conclude by writing back virtual infrastructure node details
-    user.socket.write(bssidPacket);
+    safeWrite(user, bssidPacket);
 
-    console.log(`${user.name} (MAC: ${user.macString} - IP: ${user.ipString}) joined ${user.gameCode} group ${newgroupname || '[Empty]'}.`);
+    console.log(`[Group Join] ${user.name} joined "${targetGroupName}" in ${user.gameCode}.`);
     updateStatusLog();
 }
 
+/**
+ * Removes a user from their active group and notifies remaining peers in the group.
+ * @param {Object} user - User object
+ */
 function disconnectUser(user) {
     if (user.groupName === null) {
-        console.log(`${user.name} attempted to leave ${user.gameCode} group without joining one first.`);
         user.socket.destroy();
         return;
     }
 
     const game = games.get(user.gameCode);
+    if (!game) return;
+
     const group = game.groups.get(user.groupName);
+    if (group) {
+        group.players.delete(user);
+        group.playercount--;
 
-    group.players.delete(user);
-    group.playercount--;
+        // Construct disconnect notification packet
+        const disconnectPacket = Buffer.alloc(SIZES.DISCONNECT_S2C_PACKET);
+        disconnectPacket.writeUInt8(OPCODES.DISCONNECT, 0);
+        disconnectPacket.writeUInt32BE(user.ip, 1);
 
-    // Broadcast separation flags to network loop
-    const disconnectPacket = Buffer.alloc(SIZES.DISCONNECT_S2C_PACKET);
-    disconnectPacket.writeUInt8(OPCODES.DISCONNECT, 0);
-    disconnectPacket.writeUInt32BE(user.ip, 1);
+        // Broadcast departure to room peers
+        for (let peer of group.players) {
+            safeWrite(peer, disconnectPacket);
+        }
 
-    for (let peer of group.players) {
-        peer.socket.write(disconnectPacket);
+        // Clean up empty room group
+        if (group.playercount === 0) {
+            game.groups.delete(user.groupName);
+        }
     }
 
-    console.log(`${user.name} (MAC: ${user.macString} - IP: ${user.ipString}) left ${user.gameCode} group ${user.groupName}.`);
-    
-    const oldGroup = user.groupName;
+    console.log(`[Group Leave] ${user.name} left group "${user.groupName}".`);
     user.groupName = null;
-
-    if (group.playercount === 0) {
-        game.groups.delete(oldGroup);
-    }
-
     updateStatusLog();
 }
 
+/**
+ * Handles room scanning requests sent by clients searching for available lobbies.
+ * Sends back SCAN packets for each active room group followed by a SCAN_COMPLETE packet.
+ * @param {Object} user - User object
+ */
 function handleScanRequest(user) {
     if (user.groupName !== null) {
-        console.log(`${user.name} attempted to scan for ${user.gameCode} groups without disconnecting from ${user.groupName} first.`);
         user.socket.destroy();
         return;
     }
@@ -456,56 +530,55 @@ function handleScanRequest(user) {
             const scanPacket = Buffer.alloc(SIZES.SCAN_S2C_PACKET);
             scanPacket.writeUInt8(OPCODES.SCAN, 0);
             
-            // Format dynamic space for Group Strings
             Buffer.from(groupName, 'ascii').copy(scanPacket, 1, 0, ADHOCCTL_GROUPNAME_LEN);
             
-            // Target founder tracking
-            let founderMac = Buffer.alloc(ETHER_ADDR_LEN);
-            for (let p of group.players) {
-                founderMac = p.mac; // Grab any or structural last
+            // Copy the actual group BSSID instead of iterating players
+            if (group.bssid) {
+                group.bssid.copy(scanPacket, 1 + ADHOCCTL_GROUPNAME_LEN);
             }
-            founderMac.copy(scanPacket, 1 + ADHOCCTL_GROUPNAME_LEN);
-            user.socket.write(scanPacket);
+
+            safeWrite(user, scanPacket);
         }
     }
 
-    // Complete transmission marker
-    const complete = Buffer.from([OPCODES.SCAN_COMPLETE]);
-    user.socket.write(complete);
-
-    console.log(`${user.name} (MAC: ${user.macString} - IP: ${user.ipString}) requested information on ${game ? game.groups.size : 0} ${user.gameCode} groups.`);
+    safeWrite(user, Buffer.from([OPCODES.SCAN_COMPLETE]));
 }
 
+/**
+ * Relays chat packets to all other peers present in the user's active room group.
+ * @param {Object} user - User object sending the chat message
+ * @param {Buffer} buffer - Raw client chat packet payload
+ */
 function handleChatPacket(user, buffer) {
-    let msgBuffer = buffer.subarray(1, 65);
-    let msgString = msgBuffer.toString('utf8').replace(/\0/g, '');
-
     if (user.groupName === null) {
-        console.log(`${user.name} attempted to send a text message without joining a ${user.gameCode} group first.`);
         user.socket.destroy();
         return;
     }
 
     const game = games.get(user.gameCode);
-    const group = game.groups.get(user.groupName);
-    let counter = 0;
+    if (!game) return;
 
+    const group = game.groups.get(user.groupName);
+    if (!group) return;
+
+    const msgBuffer = buffer.subarray(1, 65);
     const outPacket = Buffer.alloc(SIZES.CHAT_S2C_PACKET);
     outPacket.writeUInt8(OPCODES.CHAT, 0);
     msgBuffer.copy(outPacket, 1);
     Buffer.from(user.name, 'utf8').copy(outPacket, 65, 0, ADHOCCTL_NICKNAME_LEN);
 
+    // Relay chat to every player in the room except the sender
     for (let peer of group.players) {
-        if (peer === user) continue;
-        peer.socket.write(outPacket);
-        counter++;
-    }
-
-    if (counter > 0) {
-        console.log(`${user.name} (MAC: ${user.macString} - IP: ${user.ipString}) sent "${msgString}" to ${counter} players in ${user.gameCode} group ${user.groupName}.`);
+        if (peer !== user) {
+            safeWrite(peer, outPacket);
+        }
     }
 }
 
+/**
+ * Fully logs out a user by removing them from active room groups, game metrics, and server user sets.
+ * @param {Object} user - User object disconnecting
+ */
 function logoutUser(user) {
     if (!activeUsers.has(user)) return;
 
@@ -519,100 +592,69 @@ function logoutUser(user) {
         const game = games.get(user.gameCode);
         if (game) {
             game.playercount--;
-            console.log(`${user.name} (MAC: ${user.macString} - IP: ${user.ipString}) stopped playing ${user.gameCode}.`);
-            if (game.playercount === 0) {
+            // Clean up game object if no active players remain
+            if (game.playercount <= 0) {
                 games.delete(user.gameCode);
             }
         }
-    } else {
-        console.log(`Dropped Connection to ${user.ipString}.`);
     }
 
+    console.log(`[Logout] Client ${user.name || user.ipString} disconnected.`);
     updateStatusLog();
 }
 
-// --- Global System Safe Shutdown Routines ---
+// --- Safe Shutdown Matrix ---
 
+/**
+ * Gracefully shuts down the server: broadcasts shutdown messages to connected clients,
+ * destroys active sockets, and terminates process.
+ */
 function shutdown() {
-    console.log("\nShutting down... please wait.");
-    if (activeUsers.size > 0) {
-        // Send Global Broadcast Notification message 
-        const outPacket = Buffer.alloc(SIZES.CHAT_S2C_PACKET);
-        outPacket.writeUInt8(OPCODES.CHAT, 0);
-        Buffer.from(SERVER_SHUTDOWN_MESSAGE, 'utf8').copy(outPacket, 1, 0, 64);
-        // Leaving Name section empty/null indicates system global context
-        
-        for (let user of activeUsers) {
-            if (user.groupName !== null) {
-                user.socket.write(outPacket);
-            }
-            user.socket.destroy();
+    console.log("\n[Shutdown] Closing network sockets...");
+    const outPacket = Buffer.alloc(SIZES.CHAT_S2C_PACKET);
+    outPacket.writeUInt8(OPCODES.CHAT, 0);
+    Buffer.from(SERVER_SHUTDOWN_MESSAGE, 'utf8').copy(outPacket, 1, 0, 64);
+
+    for (let user of activeUsers) {
+        if (user.groupName !== null) {
+            safeWrite(user, outPacket);
         }
+        user.socket.destroy();
     }
-    console.log("Shutdown complete.");
+    
+    console.log("[Shutdown] Server offline.");
     process.exit(0);
 }
 
+// Process termination signal hooks
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 
-// Global memory cache for instant lookups
+/**
+ * Asynchronously preloads game titles and cross-region mappings from the MySQL database into memory caches.
+ */
 async function loadGameDatabase() {
     try {
         const [rows] = await db.execute('SELECT game_id, game_name FROM psp_games');
         for (const row of rows) {
-            databaseMock.productids.set(row.game_id, row.game_name);
+            databaseCache.productids.set(row.game_id, row.game_name);
         }
+
         const [rows2] = await db.execute('SELECT id_from, id_to FROM crosslinks');
         for (const row of rows2) {
-            databaseMock.crosslinks.set(row.id_from, row.id_to);
+            databaseCache.crosslinks.set(row.id_from, row.id_to);
         }
-        console.log(`[DB] Successfully cached ${databaseMock.productids.size} PSP game titles and ${databaseMock.crosslinks.size} crosslinks in memory.`);
+
+        console.log(`[DB Initialization] Loaded ${databaseCache.productids.size} games and ${databaseCache.crosslinks.size} crosslinks.`);
     } catch (err) {
-        console.error('[DB] Failed to load game database cache:', err.message);
+        console.error('[DB Initialization Error]', err.message);
     }
 }
 
-
-const groupsize = new Map([
-    ['CODRTV', '6']
-]);
-
-function crossregion(groupName, game, user) {
-
-    const maxPlayers = parseInt(groupsize.get(groupName) || '6', 10);
-
-    // STEP 1: Check if the user is ALREADY inside an existing bucket!
-    // If they are, just return that room so we don't spawn a new one.
-    for (const [existingGroupName, group] of game.groups.entries()) {
-        if (existingGroupName.startsWith(groupName) && group.players.has(user)) {
-            return existingGroupName;
-        }
-    }
-
-    let bucketIndex = 0;
-    let paddedIndex = '';
-
-    while (true){
-        // Converts 0 -> "00", 1 -> "01", 9 -> "09", 10 -> "10"
-        paddedIndex = `${groupName}${String(bucketIndex).padStart(2, '0')}`;
-        const group = game.groups.get(paddedIndex);
-        // Always exactly 8 bytes: "CODRTV" + 2 digits
-        if (!game.groups.has(paddedIndex)) {
-            game.groups.set(paddedIndex, { playercount: 0, players: new Set() });
-            return paddedIndex;
-        } else if (game.groups.has(paddedIndex) && group.playercount < groupsize.get(groupName)) {
-            return paddedIndex;
-        }
-        
-        bucketIndex++;
-    }
-}
-
-// --- Initialization Block ---
+// System Startup Sequence: Initialises DB cache, then begins listening for TCP network connections
 loadGameDatabase().then(() => {
     server.listen(SERVER_PORT, '0.0.0.0', () => {
         updateStatusLog();
-        console.log(`Listening for Connections on TCP Port ${SERVER_PORT}.`);
+        console.log(`[System Ready] Server listening on TCP port ${SERVER_PORT}.`);
     });
 });
