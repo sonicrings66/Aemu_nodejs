@@ -90,4 +90,4 @@ The server loads `aemu_postoffice.js` automatically via the `require()` call in 
 
 ## License
 
-This repository does not currently declare a license. Use it only in accordance with the relevant project and platform rules for your environment.
+This project is licensed under the [GNU General Public License v3.0](LICENSE) - based on original works by Coldbird.
