@@ -8,7 +8,7 @@ const net = require('net');
 const fs = require('fs').promises;
 const path = require('path');
 const db = require('./mysql');
-//require('./aemu_postoffice.js');
+require('./aemu_postoffice.js');
 
 // --- Configuration Constants ---
 const SERVER_PORT = 27312;              // TCP listening port
