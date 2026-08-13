@@ -1,6 +1,6 @@
 # AEMU Node.js Server
 
-This project is a Node.js implementation of an AEMU-style game server inspired by Mr Coldbird's AEMU architecture. It bundles a Kethen-based `aemu_postoffice.js` relay/postoffice component directly into the server, alongside a MySQL-backed game/product lookup layer.
+This project is a Node.js implementation of an AEMU-style game server inspired by Mr Coldbird's AEMU architecture. It bundles a Kethen's `aemu_postoffice.js` relay/postoffice component directly into the server, alongside a MySQL-backed game/product lookup layer.
 
 ## Overview
 
