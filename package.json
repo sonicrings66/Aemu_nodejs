@@ -1,5 +1,5 @@
 {
   "dependencies": {
-    "mysql2": "^3.23.1"
+    "mysql2": "^3.25.0"
   }
 }
